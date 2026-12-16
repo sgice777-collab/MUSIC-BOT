@@ -1,0 +1,22 @@
+{
+  "name": "mew-music-cyber",
+  "version": "3.0.0",
+  "private": true,
+  "description": "MEW MUSIC Cyber Premium Discord bot",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "deploy-commands": "node src/deploy-commands.js",
+    "postinstall": "node scripts/get-ytdlp.js",
+    "check": "node scripts/selfcheck.js"
+  },
+  "engines": { "node": ">=22.12.0" },
+  "dependencies": {
+    "@discordjs/voice": "^0.19.2",
+    "discord.js": "^14.26.0",
+    "dotenv": "^16.4.7",
+    "ffmpeg-static": "^5.2.0",
+    "libsodium-wrappers": "^0.7.15",
+    "opusscript": "^0.1.1"
+  }
+}
