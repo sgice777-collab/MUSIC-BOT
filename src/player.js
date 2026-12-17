@@ -3,11 +3,13 @@ const { EventEmitter } = require("node:events");
 const { spawn } = require("node:child_process");
 const {
   createAudioPlayer, createAudioResource, joinVoiceChannel, entersState,
-  AudioPlayerStatus, VoiceConnectionStatus, StreamType, NoSubscriberBehavior
+  AudioPlayerStatus, VoiceConnectionStatus, StreamType, NoSubscriberBehavior, generateDependencyReport
 } = require("@discordjs/voice");
 const cfg = require("./config");
 const sources = require("./sources");
 const { shuffle, pick, language } = require("./util");
+
+console.log(generateDependencyReport());   // shows opus / encryption / DAVE libraries in the host logs
 
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
 const R48 = "aresample=48000";
@@ -46,7 +48,9 @@ class Session extends EventEmitter {
     this.sleepAt = 0; this.sleepTimer = null; this.idleTimer = null; this.aloneTimer = null;
     this.game = null;
 
+    this.startedAt = 0;
     this.player.on(AudioPlayerStatus.Idle, () => this.onIdle());
+    this.player.on("stateChange", (o, n) => console.log(`[player] ${o.status} -> ${n.status}`));
     this.player.on("error", (e) => { console.error("[player]", e.message); this.notice(`⚠️ Audio error: ${shortErr(e)}`); });
   }
 
@@ -75,6 +79,8 @@ class Session extends EventEmitter {
         adapterCreator: voiceChannel.guild.voiceAdapterCreator, selfDeaf: true
       });
       this.connection = conn;
+      conn.on("stateChange", (o, n) => console.log(`[voice] ${o.status} -> ${n.status}` + (n.status === "disconnected" ? ` (reason ${n.reason}, close code ${n.closeCode ?? "-"})` : "")));
+      conn.on("debug", (m) => { if (/dave|encrypt|close|udp|ip discovery|session|ready/i.test(m)) console.log("[voice:debug]", String(m).slice(0, 200)); });
       conn.on("error", (e) => console.error("[voice]", e.message));
       conn.on(VoiceConnectionStatus.Disconnected, async () => {
         try {
@@ -87,7 +93,7 @@ class Session extends EventEmitter {
       conn.on(VoiceConnectionStatus.Destroyed, () => {
         if (this.connection === conn) { this.connection = null; this.hardStop(); this.update(); }
       });
-      conn.subscribe(this.player);
+      if (!conn.subscribe(this.player)) console.warn("[voice] subscribe to the audio player failed");
     }
     try { await entersState(this.connection, VoiceConnectionStatus.Ready, 20_000); }
     catch {
@@ -127,6 +133,8 @@ class Session extends EventEmitter {
     try {
       const url = await sources.streamUrl(track);
       if (gen !== this.gen) return;               // superseded while resolving
+      let host = "?"; try { host = new URL(url).hostname; } catch { /* keep ? */ }
+      console.log(`[stream] ${track.source} -> ${host}`);
       const args = ["-hide_banner", "-loglevel", "error", "-nostdin",
         "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5", "-user_agent", UA];
       if (offset > 0) args.push("-ss", String(offset));
@@ -140,18 +148,23 @@ class Session extends EventEmitter {
       this.killProc();
       const proc = spawn(cfg.ffmpeg, args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
       this.proc = proc;
-      let gotData = false, err = "";
-      proc.stdout.once("data", () => { gotData = true; });
+      const t0 = Date.now();
+      let err = "";
+      console.log(`[ffmpeg] start host=${new URL(url).hostname} offset=${offset} filters="${af || "none"}"`);
       proc.stderr.on("data", (d) => { err = (err + d).slice(-600); });
-      proc.on("error", (e) => { if (gen === this.gen) this.notice(`⚠️ ffmpeg failed to start: ${e.message}`); });
-      proc.on("close", (code) => {
-        if (gen === this.gen && !gotData && code !== 0 && code !== null)
-          this.notice(`⚠️ ffmpeg exited (${code}): ${err.trim().split("\n").pop() || "no output"}`);
+      proc.on("error", (e) => { console.error("[ffmpeg] spawn error:", e.message); if (gen === this.gen) this.notice(`⚠️ ffmpeg failed to start: ${e.message}`); });
+      const stall = setTimeout(() => { if (gen === this.gen && !proc.stdout.bytesRead) console.warn("[ffmpeg] no audio data after 10 s (stalled connecting to the source)"); }, 10_000);
+      proc.on("close", (code, sig) => {
+        clearTimeout(stall);
+        const bytes = proc.stdout.bytesRead || 0;
+        console.log(`[ffmpeg] exit code=${code} signal=${sig || "-"} bytes=${bytes} after ${Date.now() - t0} ms${err.trim() ? ` stderr="${err.trim().split("\n").pop()}"` : ""}`);
+        if (gen === this.gen && !bytes && sig !== "SIGKILL")
+          this.notice(`⚠️ ffmpeg gave no audio (exit ${code}): ${err.trim().split("\n").pop() || "no error text"}`);
       });
 
       const resource = createAudioResource(proc.stdout, { inputType: StreamType.Raw, inlineVolume: true });
       resource.volume.setVolume(this.volume * this.fade);
-      this.base = offset; this.paused = false; this.resumedAt = Date.now();
+      this.base = offset; this.paused = false; this.resumedAt = Date.now(); this.startedAt = Date.now();
       this.player.play(resource);
     } finally {
       if (gen === this.gen) this.switching = false;
@@ -170,6 +183,8 @@ class Session extends EventEmitter {
     if (this.switching || this.game) return;
     this.killProc();
     const prev = this.current;
+    if (prev && !this.skipFlag && Date.now() - this.startedAt < 3000)
+      this.notice(`⚠️ **${String(prev.title).slice(0, 80)}** stopped after ${((Date.now() - this.startedAt) / 1000).toFixed(1)}s, before any real playback. The Railway logs ([ffmpeg] / [voice] lines) show why.`);
     this.current = null; this.base = 0; this.resumedAt = 0; this.paused = false;
     if (prev) {
       if (this.loop === "track" && !this.skipFlag) this.queue.unshift(prev);
